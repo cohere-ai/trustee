@@ -297,6 +297,9 @@ impl EarAttestationTokenBroker {
             appraisal.extensions = extensions;
 
             appraisal.annotated_evidence = tcb_claims;
+            if tee_claims.tee == Tee::Tdx {
+                drop_tdx_event_log(&mut appraisal.annotated_evidence);
+            }
             appraisal.policy_id = Some(policy_ids[0].clone());
             appraisal.update_status_from_trust_vector();
 
@@ -512,6 +515,16 @@ pub fn transform_claims(
     Ok(output_claims)
 }
 
+/// Removes the TDX event log from a token's annotated evidence.
+///
+/// The verifier has already replayed it against the RTMRs, and the policy saw
+/// it, but it is over half the token's size.
+fn drop_tdx_event_log(evidence: &mut BTreeMap<String, RawValue>) {
+    if let Some(RawValue::Map(tdx)) = evidence.get_mut("tdx") {
+        tdx.retain(|(key, _)| !matches!(key, RawValue::String(k) if k == "uefi_event_logs"));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use assert_json_diff::assert_json_eq;
@@ -626,6 +639,59 @@ mod tests {
                 "sha256:{}",
                 hex::encode(<sha2::Sha256 as sha2::Digest>::digest(policy))
             ),
+        );
+    }
+
+    #[tokio::test]
+    async fn test_tdx_event_log_reaches_policy_not_token() {
+        let storage = KeyValueStorageStructConfig::default()
+            .to_client_with_namespace(KeyValueStorageType::Memory, AS_POLICY_STORAGE_NAMESPACE)
+            .await
+            .unwrap();
+        let policy = b"package policy\n\
+            import rego.v1\n\
+            default hardware := 97\n\
+            hardware := 2 if count(input.tdx.uefi_event_logs) > 0\n\
+            trust_claims := {\"hardware\": hardware}\n\
+            extensions := []\n";
+        storage
+            .set(
+                "event_log_cpu.rego",
+                policy,
+                SetParameters { overwrite: true },
+            )
+            .await
+            .unwrap();
+        let broker = EarAttestationTokenBroker::new(EarTokenConfiguration::default(), storage)
+            .await
+            .unwrap();
+
+        let token = broker
+            .issue(
+                vec![TeeClaims {
+                    tee: Tee::Tdx,
+                    tee_class: "cpu".to_string(),
+                    claims: json!({"quote": {"body": {"rtmr_0": "00"}}, "uefi_event_logs": [{"index": 1}]}),
+                    runtime_data_claims: json!({}),
+                    init_data_claims: json!({}),
+                }],
+                vec!["event_log".into()],
+                None,
+            )
+            .await
+            .unwrap();
+
+        let payload: Value = serde_json::from_slice(
+            &URL_SAFE_NO_PAD
+                .decode(token.split('.').nth(1).unwrap())
+                .unwrap(),
+        )
+        .unwrap();
+        let cpu = &payload["submods"]["cpu0"];
+        assert_eq!(cpu["ear.trustworthiness-vector"]["hardware"], 2);
+        assert_eq!(
+            cpu["ear.veraison.annotated-evidence"]["tdx"],
+            json!({"quote": {"body": {"rtmr_0": "00"}}})
         );
     }
 
